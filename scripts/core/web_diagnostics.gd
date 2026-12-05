@@ -2,11 +2,22 @@ class_name WebDiagnostics
 extends RefCounted
 
 const HEARTBEAT_SECONDS: float = 2.0
+const WEB_SHADOW_ATLAS_SIZE: int = 2048
+const SAFE_SCALING_3D: float = 0.75
 
 var enabled: bool = false
 var safe_mode: bool = false
 var last_swallow: Dictionary = {}
 var _heartbeat_elapsed: float = 0.0
+
+
+static func web_budget(safe_mode_value: bool = false) -> Dictionary:
+	return {
+		"msaa_3d": Viewport.MSAA_DISABLED,
+		"shadow_atlas_size": WEB_SHADOW_ATLAS_SIZE,
+		"scaling_3d_scale": SAFE_SCALING_3D if safe_mode_value else 1.0,
+		"shadows_enabled": not safe_mode_value,
+	}
 
 
 func _init() -> void:
@@ -17,10 +28,14 @@ func _init() -> void:
 
 
 func configure_viewport(viewport: Viewport) -> void:
-	if not safe_mode:
+	if not enabled:
 		return
-	viewport.scaling_3d_scale = 0.75
-	viewport.msaa_3d = Viewport.MSAA_DISABLED
+	var budget := web_budget(safe_mode)
+	viewport.msaa_3d = int(budget.msaa_3d)
+	viewport.scaling_3d_scale = float(budget.scaling_3d_scale)
+	RenderingServer.directional_shadow_atlas_set_size(int(budget.shadow_atlas_size), true)
+	var script := "window.BlackholeDiagnostics && window.BlackholeDiagnostics.noteRenderBudget(%s);" % JSON.stringify(budget)
+	JavaScriptBridge.eval(script, true)
 
 
 func apply_safe_scene(root: Node) -> void:

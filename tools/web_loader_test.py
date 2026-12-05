@@ -434,6 +434,91 @@ def exercise_duplicate_tab(context, url: str, result: dict) -> None:
         original.close()
 
 
+def exercise_mobile_viewport(browser, url: str, output: Path, result: dict) -> None:
+    """Emulates a 3x mobile viewport and asserts the backing buffer is capped."""
+
+    def run_case(name: str, seed_safe: bool) -> dict:
+        context = browser.new_context(
+            viewport={"width": 390, "height": 844},
+            device_scale_factor=3,
+            is_mobile=True,
+            has_touch=True,
+            user_agent=(
+                "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) "
+                "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+            ),
+        )
+        if seed_safe:
+            context.add_init_script("""
+                try {
+                    window.sessionStorage.setItem('blackhole-city-runtime-v1', JSON.stringify({
+                        phase: 'running',
+                        abnormal: true,
+                        interruptionCount: 0,
+                        tabId: 'seed-' + String(Date.now()),
+                        gameplay: null,
+                    }));
+                } catch (_) {}
+            """)
+        page = context.new_page()
+        errors: list[str] = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        try:
+            page.goto(url, wait_until="domcontentloaded")
+            wait_for_engine(page, [], set())
+            wait_for_gameplay(page)
+            canvas = page.evaluate("""
+                () => {
+                    const element = document.getElementById('canvas');
+                    const rect = element.getBoundingClientRect();
+                    const snapshot = JSON.parse(window.BlackholeDiagnostics.snapshot()).current;
+                    return {
+                        cssWidth: rect.width,
+                        cssHeight: rect.height,
+                        width: element.width,
+                        height: element.height,
+                        devicePixelRatio: window.devicePixelRatio,
+                        pixelRatioCap: snapshot.pixelRatioCap,
+                        effectivePixelRatio: snapshot.effectivePixelRatio,
+                        safeMode: snapshot.safeMode,
+                        renderBudget: snapshot.renderBudget || null,
+                    };
+                }
+            """)
+            page.screenshot(path=output / f"mobile-{name}.png")
+        finally:
+            page.close()
+            context.close()
+        case = dict(canvas)
+        case["page_errors"] = errors
+        case["backing_megapixels"] = round(canvas["width"] * canvas["height"] / 1_000_000, 3)
+        return case
+
+    normal = run_case("normal", False)
+    safe = run_case("safe", True)
+    result["normal"] = normal
+    result["safe"] = safe
+    checks: dict[str, bool] = {
+        "mobile_normal_pixel_ratio_capped": normal["devicePixelRatio"] == 2
+        and normal["pixelRatioCap"] == 2,
+        "mobile_normal_backing_within_2x": normal["width"] <= 2 * normal["cssWidth"] + 1
+        and normal["height"] <= 2 * normal["cssHeight"] + 1,
+        "mobile_normal_backing_below_1_5mp": normal["backing_megapixels"] < 1.5,
+        "mobile_safe_pixel_ratio_capped": safe["devicePixelRatio"] == 1.5
+        and safe["pixelRatioCap"] == 1.5,
+        "mobile_safe_backing_within_1_5x": safe["width"] <= 1.5 * safe["cssWidth"] + 1
+        and safe["height"] <= 1.5 * safe["cssHeight"] + 1,
+        "mobile_safe_backing_below_0_85mp": safe["backing_megapixels"] < 0.85,
+        "mobile_viewport_no_page_errors": not normal["page_errors"] and not safe["page_errors"],
+        "mobile_render_budget_applied": bool(normal["renderBudget"])
+        and normal["renderBudget"].get("shadow_atlas_size") == 2048
+        and normal["renderBudget"].get("msaa_3d") == 0
+        and bool(safe["renderBudget"])
+        and safe["renderBudget"].get("shadows_enabled") is False,
+    }
+    result["checks"] = checks
+
+
 def exercise_interruption_recovery(context, url: str, output: Path, result: dict) -> None:
     page = context.new_page()
     checks: dict[str, bool] = {}
@@ -672,23 +757,29 @@ def main() -> int:
             report["duplicate_tab"] = {}
             exercise_duplicate_tab(context, url, report["duplicate_tab"])
             report["checks"].update(report["duplicate_tab"]["checks"])
+            report["mobile_viewport"] = {}
+            exercise_mobile_viewport(browser, url, args.output, report["mobile_viewport"])
+            report["checks"].update(report["mobile_viewport"]["checks"])
             browser.close()
 
         attempts = list(InterruptingHandler.wasm_attempts)
         report["wasm_attempts"] = attempts
         report["second_load_requests"] = second_requests
         report["retry_messages"] = sorted(retry_messages)
-        report["checks"]["interrupted_once"] = len(attempts) == 2 and attempts[0]["range"] is None
+        # Later mobile-viewport cases use fresh contexts and therefore fetch the
+        # WASM again; only the first two attempts belong to the interruption probe.
+        first_attempts = attempts[:2]
+        report["checks"]["interrupted_once"] = len(first_attempts) == 2 and first_attempts[0]["range"] is None
         report["checks"]["versioned_resource_used"] = (
-            len(attempts) == 2
-            and attempts[0]["path"].startswith("/play.")
-            and attempts[0]["path"] != "/play.wasm"
-            and attempts[0]["path"].endswith(".wasm")
+            len(first_attempts) == 2
+            and first_attempts[0]["path"].startswith("/play.")
+            and first_attempts[0]["path"] != "/play.wasm"
+            and first_attempts[0]["path"].endswith(".wasm")
         )
         report["checks"]["resumed_from_byte"] = (
-            len(attempts) == 2
-            and attempts[1]["start"] == 2 * 1024 * 1024
-            and attempts[1]["range"] == "bytes=2097152-"
+            len(first_attempts) == 2
+            and first_attempts[1]["start"] == 2 * 1024 * 1024
+            and first_attempts[1]["range"] == "bytes=2097152-"
         )
         report["checks"]["retry_was_visible"] = bool(retry_messages)
         report["checks"]["progress_monotonic"] = all(

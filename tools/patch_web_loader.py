@@ -92,6 +92,31 @@ LOADER_SCRIPT = r"""
 	};
 	let recoveryBlocked = interruptionCount >= 2;
 
+	// iOS WebKit kills the WebContent process when the 3x backing buffer plus
+	// multisampling and a 4096 shadow atlas exceed its budget, then reloads the
+	// page and repeats. Cap the effective pixel ratio before the engine reads it.
+	const PIXEL_RATIO_CAP = 2.0;
+	const PIXEL_RATIO_CAP_SAFE = 1.5;
+	const nativePixelRatio = Number(window.devicePixelRatio) || 1;
+	function pixelRatioCap() {
+		return diagnostic.safeMode ? PIXEL_RATIO_CAP_SAFE : PIXEL_RATIO_CAP;
+	}
+	function applyPixelRatioCap() {
+		const cap = pixelRatioCap();
+		const effective = Math.min(nativePixelRatio, cap);
+		try {
+			Object.defineProperty(window, 'devicePixelRatio', {
+				configurable: true,
+				get: function () { return effective; },
+			});
+		} catch (_) {
+			// Some embedded hosts expose devicePixelRatio as a non-configurable accessor.
+		}
+		diagnostic.pixelRatioCap = cap;
+		diagnostic.effectivePixelRatio = effective;
+	}
+	applyPixelRatioCap();
+
 	function persistDiagnostic() {
 		try {
 			window.sessionStorage.setItem(diagnosticStorageKey, JSON.stringify(diagnostic));
@@ -133,6 +158,10 @@ LOADER_SCRIPT = r"""
 		},
 		snapshot: function () {
 			return JSON.stringify({current: diagnostic, previous: previousDiagnostic});
+		},
+		noteRenderBudget: function (payload) {
+			diagnostic.renderBudget = payload || null;
+			persistDiagnostic();
 		},
 	};
 	persistDiagnostic();
@@ -214,6 +243,7 @@ LOADER_SCRIPT = r"""
 				diagnostic.safeMode = false;
 				diagnostic.duplicateTab = true;
 				recoveryBlocked = false;
+				applyPixelRatioCap();
 				recordBrowserEvent('duplicate-tab');
 			}
 		}
@@ -270,7 +300,8 @@ LOADER_SCRIPT = r"""
 		const percent = Math.floor(loaded * 100 / totalBytes);
 		statusDetail.textContent = '下载游戏资源 ' + percent + '% · ' +
 			formatMB(loaded) + ' / ' + formatMB(totalBytes) + ' MB' + retryDetail +
-			(diagnostic.safeMode ? ' · 稳定模式' : '');
+			(diagnostic.safeMode ? ' · 稳定模式' : '') +
+			' · 渲染比 ' + Number(diagnostic.pixelRatioCap || 1).toFixed(1) + '×';
 	}
 
 	function showRecoveryStop() {
@@ -459,9 +490,13 @@ LOADER_SCRIPT = r"""
 				if (received !== expected) {
 					throw new Error(name + ' 下载不完整：' + received + ' / ' + expected + ' 字节');
 				}
-				return new Blob(chunks, {
+				const blob = new Blob(chunks, {
 					type: name.endsWith('.wasm') ? 'application/wasm' : 'application/octet-stream',
 				});
+				// The Blob already copied the bytes; keeping the chunk list alive
+				// doubles the resident WASM footprint during verification on iOS.
+				chunks.length = 0;
+				return blob;
 			} catch (error) {
 				if (reader) {
 					try { await reader.cancel(); } catch (_) { /* Already closed. */ }
@@ -570,6 +605,7 @@ LOADER_SCRIPT = r"""
 			recoveryBlocked = false;
 			diagnostic.safeMode = true;
 			diagnostic.phase = 'loading';
+			applyPixelRatioCap();
 			recordBrowserEvent('manual-safe-retry');
 			void boot();
 			return;
@@ -634,6 +670,9 @@ def main() -> int:
             "BlackholeDiagnostics",
             "recovery-blocked",
             "webglcontextlost",
+            "const PIXEL_RATIO_CAP_SAFE = 1.5",
+            "applyPixelRatioCap()",
+            "chunks.length = 0;",
         ]
         missing = [marker for marker in required if marker not in html]
         if missing:

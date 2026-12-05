@@ -4,10 +4,14 @@ extends Node
 var home_screen: Control
 var session: GameSession
 var current_seed: int = -1
+var web_diagnostics := WebDiagnostics.new()
 var _seed_rng := RandomNumberGenerator.new()
 
 
 func _ready() -> void:
+	# Apply the Web render budget before the home screen renders, so a 3x iOS
+	# viewport never allocates the full-resolution multisampled target first.
+	web_diagnostics.configure_viewport(get_viewport())
 	_seed_rng.randomize()
 	show_home()
 

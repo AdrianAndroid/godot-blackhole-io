@@ -132,14 +132,14 @@ body {
 			<button id="status-retry" type="button" hidden>重试加载</button>
 		</div>
 
-		<script src="play.a966a4202d7e8d4cf6adf6c7b01a44c5425a83ff.js"></script>
+		<script src="play.c39253fe8de602dd5f594cb6cf8b256cc3c6c817.js"></script>
 		<script>
-const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"play","experimentalVK":false,"fileSizes":{"play.pck":1605912,"play.wasm":39514754},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
+const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"play","experimentalVK":false,"fileSizes":{"play.pck":1606568,"play.wasm":39514754},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
 const GODOT_THREADS_ENABLED = false;
 let engine = null;
 
-const GAME_VERSION = "a966a4202d7e8d4cf6adf6c7b01a44c5425a83ff";
-const GAME_SHA256 = {"play.pck": "d7fe72be9f7941212c4d363b0ae776d7183e2cef6c05a62e5bc264e00236eca3", "play.wasm": "fc74679e3b97f76878947fcd4fbe1268cbfa6188182a2e33bbc3f5dc9bfa57d0"};
+const GAME_VERSION = "c39253fe8de602dd5f594cb6cf8b256cc3c6c817";
+const GAME_SHA256 = {"play.pck": "bc6dc928d3fd0413687a57df33c722e289bf769e47d46f821069461cfeaaf033", "play.wasm": "fc74679e3b97f76878947fcd4fbe1268cbfa6188182a2e33bbc3f5dc9bfa57d0"};
 
 (function () {
 	const statusOverlay = document.getElementById('status');
@@ -198,6 +198,31 @@ const GAME_SHA256 = {"play.pck": "d7fe72be9f7941212c4d363b0ae776d7183e2cef6c05a6
 	};
 	let recoveryBlocked = interruptionCount >= 2;
 
+	// iOS WebKit kills the WebContent process when the 3x backing buffer plus
+	// multisampling and a 4096 shadow atlas exceed its budget, then reloads the
+	// page and repeats. Cap the effective pixel ratio before the engine reads it.
+	const PIXEL_RATIO_CAP = 2.0;
+	const PIXEL_RATIO_CAP_SAFE = 1.5;
+	const nativePixelRatio = Number(window.devicePixelRatio) || 1;
+	function pixelRatioCap() {
+		return diagnostic.safeMode ? PIXEL_RATIO_CAP_SAFE : PIXEL_RATIO_CAP;
+	}
+	function applyPixelRatioCap() {
+		const cap = pixelRatioCap();
+		const effective = Math.min(nativePixelRatio, cap);
+		try {
+			Object.defineProperty(window, 'devicePixelRatio', {
+				configurable: true,
+				get: function () { return effective; },
+			});
+		} catch (_) {
+			// Some embedded hosts expose devicePixelRatio as a non-configurable accessor.
+		}
+		diagnostic.pixelRatioCap = cap;
+		diagnostic.effectivePixelRatio = effective;
+	}
+	applyPixelRatioCap();
+
 	function persistDiagnostic() {
 		try {
 			window.sessionStorage.setItem(diagnosticStorageKey, JSON.stringify(diagnostic));
@@ -239,6 +264,10 @@ const GAME_SHA256 = {"play.pck": "d7fe72be9f7941212c4d363b0ae776d7183e2cef6c05a6
 		},
 		snapshot: function () {
 			return JSON.stringify({current: diagnostic, previous: previousDiagnostic});
+		},
+		noteRenderBudget: function (payload) {
+			diagnostic.renderBudget = payload || null;
+			persistDiagnostic();
 		},
 	};
 	persistDiagnostic();
@@ -320,6 +349,7 @@ const GAME_SHA256 = {"play.pck": "d7fe72be9f7941212c4d363b0ae776d7183e2cef6c05a6
 				diagnostic.safeMode = false;
 				diagnostic.duplicateTab = true;
 				recoveryBlocked = false;
+				applyPixelRatioCap();
 				recordBrowserEvent('duplicate-tab');
 			}
 		}
@@ -376,7 +406,8 @@ const GAME_SHA256 = {"play.pck": "d7fe72be9f7941212c4d363b0ae776d7183e2cef6c05a6
 		const percent = Math.floor(loaded * 100 / totalBytes);
 		statusDetail.textContent = '下载游戏资源 ' + percent + '% · ' +
 			formatMB(loaded) + ' / ' + formatMB(totalBytes) + ' MB' + retryDetail +
-			(diagnostic.safeMode ? ' · 稳定模式' : '');
+			(diagnostic.safeMode ? ' · 稳定模式' : '') +
+			' · 渲染比 ' + Number(diagnostic.pixelRatioCap || 1).toFixed(1) + '×';
 	}
 
 	function showRecoveryStop() {
@@ -565,9 +596,13 @@ const GAME_SHA256 = {"play.pck": "d7fe72be9f7941212c4d363b0ae776d7183e2cef6c05a6
 				if (received !== expected) {
 					throw new Error(name + ' 下载不完整：' + received + ' / ' + expected + ' 字节');
 				}
-				return new Blob(chunks, {
+				const blob = new Blob(chunks, {
 					type: name.endsWith('.wasm') ? 'application/wasm' : 'application/octet-stream',
 				});
+				// The Blob already copied the bytes; keeping the chunk list alive
+				// doubles the resident WASM footprint during verification on iOS.
+				chunks.length = 0;
+				return blob;
 			} catch (error) {
 				if (reader) {
 					try { await reader.cancel(); } catch (_) { /* Already closed. */ }
@@ -676,6 +711,7 @@ const GAME_SHA256 = {"play.pck": "d7fe72be9f7941212c4d363b0ae776d7183e2cef6c05a6
 			recoveryBlocked = false;
 			diagnostic.safeMode = true;
 			diagnostic.phase = 'loading';
+			applyPixelRatioCap();
 			recordBrowserEvent('manual-safe-retry');
 			void boot();
 			return;
